@@ -1,0 +1,406 @@
+
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+  jidNormalizedUser
+} from "@whiskeysockets/baileys";
+
+import P from "pino";
+import readline from "readline";
+
+const BOT_NAME = "X Rahul Baby";
+const PREFIX = "!";
+
+const logger = P({ level: "silent" });
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout
+});
+
+const ask = (question) =>
+  new Promise(resolve => rl.question(question, resolve));
+
+// Group settings
+const groupSettings = new Map();
+const warnings = new Map();
+
+function getSettings(group) {
+  if (!groupSettings.has(group)) {
+    groupSettings.set(group, {
+      antilink: false,
+      welcome: true
+    });
+  }
+  return groupSettings.get(group);
+}
+
+function getText(msg) {
+  const m = msg.message;
+  if (!m) return "";
+
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    ""
+  );
+}
+
+function getSender(msg) {
+  return jidNormalizedUser(
+    msg.key.participant || msg.key.remoteJid
+  );
+}
+
+async function startBot() {
+  const { state, saveCreds } =
+    await useMultiFileAuthState("./session");
+
+  const sock = makeWASocket({
+    auth: state,
+    logger,
+    markOnlineOnConnect: false,
+    printQRInTerminal: false
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === "connecting") {
+      console.log("Connecting to WhatsApp...");
+    }
+
+    if (connection === "open") {
+      console.log("✅ " + BOT_NAME + " Connected!");
+    }
+
+    if (connection === "close") {
+      const code = lastDisconnect?.error?.output?.statusCode;
+
+      if (code !== DisconnectReason.loggedOut) {
+        console.log("Reconnecting...");
+        startBot();
+      } else {
+        console.log("Logged out. Pair again.");
+      }
+    }
+  });
+
+  // Pairing code
+  if (!state.creds.registered) {
+    const number = await ask(
+      "Enter WhatsApp number with country code (without +): "
+    );
+
+    if (!/^\d{10,15}$/.test(number.trim())) {
+      console.log("Invalid phone number.");
+      process.exit(1);
+    }
+
+    const code = await sock.requestPairingCode(number.trim());
+
+    console.log("\n================================");
+    console.log("BOT NAME: " + BOT_NAME);
+    console.log("PAIRING CODE: " + code);
+    console.log("================================\n");
+    console.log("Enter this code in WhatsApp Linked Devices.");
+  }
+
+  // Welcome message
+  sock.ev.on("group-participants.update", async (event) => {
+    const settings = getSettings(event.id);
+
+    if (event.action === "add" && settings.welcome) {
+      for (const user of event.participants) {
+        await sock.sendMessage(event.id, {
+          text: `Welcome @${user.split("@")[0]} 🎉\nWelcome to our group!`,
+          mentions: [user]
+        });
+      }
+    }
+  });
+
+  // Message handler
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+
+    for (const msg of messages) {
+      if (!msg.message || msg.key.fromMe) continue;
+
+      const jid = msg.key.remoteJid;
+      if (!jid) continue;
+
+      const isGroup = jid.endsWith("@g.us");
+      const sender = getSender(msg);
+      const text = getText(msg).trim();
+
+      if (!text) continue;
+
+      try {
+        let metadata = null;
+        let isAdmin = false;
+        let botIsAdmin = false;
+
+        if (isGroup) {
+          metadata = await sock.groupMetadata(jid);
+
+          const admins = metadata.participants
+            .filter(p => p.admin)
+            .map(p => jidNormalizedUser(p.id));
+
+          isAdmin = admins.includes(sender);
+
+          const botJid = jidNormalizedUser(sock.user.id);
+          botIsAdmin = admins.includes(botJid);
+
+          // Anti-link
+          const settings = getSettings(jid);
+
+          if (
+            settings.antilink &&
+            /(https?:\/\/|www\.|chat\.whatsapp\.com\/)/i.test(text) &&
+            !isAdmin
+          ) {
+            await sock.sendMessage(jid, {
+              text: "⚠️ Links are not allowed in this group.",
+              mentions: [sender]
+            });
+
+            if (botIsAdmin) {
+              await sock.groupParticipantsUpdate(
+                jid,
+                [sender],
+                "remove"
+              );
+            }
+            continue;
+          }
+        }
+
+        const args = text.split(/\s+/);
+        const command = args[0].toLowerCase();
+
+        // MENU
+        if (command === "!menu") {
+          await sock.sendMessage(jid, {
+            text:
+`╭━━━〔 ${BOT_NAME} 〕━━━╮
+
+🤖 BOT COMMANDS
+
+!menu
+!ping
+!antilink on/off
+!welcome on/off
+!groupinfo
+!admins
+!warn
+!warnings
+!kick (reply to user)
+
+╰━━━━━━━━━━━━━━━━━━╯`
+          });
+        }
+
+        // PING
+        else if (command === "!ping") {
+          await sock.sendMessage(jid, {
+            text: "🏓 Pong!\n" + BOT_NAME + " is online."
+          });
+        }
+
+        // GROUP COMMANDS
+        else if (isGroup && command === "!groupinfo") {
+          await sock.sendMessage(jid, {
+            text:
+`📌 GROUP INFORMATION
+
+Name: ${metadata.subject}
+Members: ${metadata.participants.length}
+Created: ${metadata.creation
+  ? new Date(metadata.creation * 1000).toLocaleDateString()
+  : "Unknown"}`
+          });
+        }
+
+        else if (isGroup && command === "!admins") {
+          const admins = metadata.participants.filter(p => p.admin);
+
+          await sock.sendMessage(jid, {
+            text: "👑 GROUP ADMINS\n" +
+              admins.map((p, i) =>
+                `${i + 1}. @${p.id.split("@")[0]}`
+              ).join("\n"),
+            mentions: admins.map(p => p.id)
+          });
+        }
+
+        // ANTILINK
+        else if (isGroup && command === "!antilink") {
+          if (!isAdmin) {
+            await sock.sendMessage(jid, {
+              text: "Only group admins can use this command."
+            });
+            continue;
+          }
+
+          const settings = getSettings(jid);
+          const option = args[1]?.toLowerCase();
+
+          if (option === "on" || option === "off") {
+            settings.antilink = option === "on";
+
+            await sock.sendMessage(jid, {
+              text: `Antilink is now ${option.toUpperCase()} ✅`
+            });
+          } else {
+            await sock.sendMessage(jid, {
+              text: "Use: !antilink on or !antilink off"
+            });
+          }
+        }
+
+        // WELCOME
+        else if (isGroup && command === "!welcome") {
+          if (!isAdmin) {
+            await sock.sendMessage(jid, {
+              text: "Only group admins can use this command."
+            });
+            continue;
+          }
+
+          const settings = getSettings(jid);
+          const option = args[1]?.toLowerCase();
+
+          if (option === "on" || option === "off") {
+            settings.welcome = option === "on";
+
+            await sock.sendMessage(jid, {
+              text: `Welcome message: ${option.toUpperCase()} ✅`
+            });
+          } else {
+            await sock.sendMessage(jid, {
+              text: "Use: !welcome on or !welcome off"
+            });
+          }
+        }
+
+        // WARN
+        else if (isGroup && command === "!warn") {
+          if (!isAdmin) {
+            await sock.sendMessage(jid, {
+              text: "Only admins can warn members."
+            });
+            continue;
+          }
+
+          const mentioned =
+            msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
+
+          const quoted =
+            msg.message.extendedTextMessage?.contextInfo?.participant;
+
+          const target = mentioned[0] || quoted;
+
+          if (!target) {
+            await sock.sendMessage(jid, {
+              text: "Mention or reply to a member. Example: !warn @user"
+            });
+            continue;
+          }
+
+          const key = jid + ":" + target;
+          warnings.set(key, (warnings.get(key) || 0) + 1);
+
+          await sock.sendMessage(jid, {
+            text: `⚠️ Warning issued!\nMember: @${target.split("@")[0]}\nWarnings: ${warnings.get(key)}`,
+            mentions: [target]
+          });
+        }
+
+        // WARNINGS
+        else if (isGroup && command === "!warnings") {
+          const mentioned =
+            msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
+
+          const quoted =
+            msg.message.extendedTextMessage?.contextInfo?.participant;
+
+          const target = mentioned[0] || quoted || sender;
+          const count = warnings.get(jid + ":" + target) || 0;
+
+          await sock.sendMessage(jid, {
+            text: `⚠️ Warnings: ${count}\nMember: @${target.split("@")[0]}`,
+            mentions: [target]
+          });
+        }
+
+        // KICK
+        else if (isGroup && command === "!kick") {
+          if (!isAdmin) {
+            await sock.sendMessage(jid, {
+              text: "Only group admins can use this command."
+            });
+            continue;
+          }
+
+          if (!botIsAdmin) {
+            await sock.sendMessage(jid, {
+              text: "Please make the bot a group admin first."
+            });
+            continue;
+          }
+
+          const mentioned =
+            msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
+
+          const quoted =
+            msg.message.extendedTextMessage?.contextInfo?.participant;
+
+          const target = mentioned[0] || quoted;
+
+          if (!target) {
+            await sock.sendMessage(jid, {
+              text: "Reply to a member or mention them."
+            });
+            continue;
+          }
+
+          const targetAdmin = metadata.participants.find(
+            p => jidNormalizedUser(p.id) === jidNormalizedUser(target)
+          )?.admin;
+
+          if (targetAdmin) {
+            await sock.sendMessage(jid, {
+              text: "You cannot remove another group admin."
+            });
+            continue;
+          }
+
+          await sock.groupParticipantsUpdate(
+            jid,
+            [target],
+            "remove"
+          );
+
+          await sock.sendMessage(jid, {
+            text: "Member removed by group admin."
+          });
+        }
+
+      } catch (error) {
+        console.error("Command error:", error.message);
+
+        await sock.sendMessage(jid, {
+          text: "Something went wrong. Please try again."
+        }).catch(() => {});
+      }
+    }
+  });
+}
+
+startBot().catch(console.error);
